@@ -13,17 +13,33 @@ use vello_common::fearless_simd::{Simd, SimdBase, SimdFloat, f32x8, u8x16};
 #[cfg(not(feature = "std"))]
 use vello_common::kurbo::common::FloatFuncs as _;
 
+pub(in crate::fine) fn can_reuse_shadow_row(
+    rect: &EncodedBlurredRoundedRectangle,
+    start_x: f64,
+    start_y: f64,
+) -> bool {
+    rect.x_advance.y == 0.0
+        && rect.y_advance.y.is_finite()
+        && (rect.transform * Point::new(start_x, start_y))
+            .y
+            .is_finite()
+        && rect.exponent > 0.0
+        && rect.exponent.is_finite()
+        && rect.recip_exponent > 0.0
+        && rect.recip_exponent.is_finite()
+}
+
 #[derive(Debug)]
-pub(crate) struct BlurredRoundedRectFiller<S: Simd> {
+pub(crate) struct BlurredRoundedRectFiller<S: Simd, const REUSE_ROW: bool> {
     r: f32x8<S>,
     g: f32x8<S>,
     b: f32x8<S>,
     a: f32x8<S>,
     invert: bool,
-    alpha_calculator: AlphaCalculator<S>,
+    alpha_calculator: AlphaCalculator<S, REUSE_ROW>,
 }
 
-impl<S: Simd> BlurredRoundedRectFiller<S> {
+impl<S: Simd, const REUSE_ROW: bool> BlurredRoundedRectFiller<S, REUSE_ROW> {
     pub(crate) fn new(
         simd: S,
         rect: &EncodedBlurredRoundedRectangle,
@@ -61,7 +77,7 @@ impl<S: Simd> BlurredRoundedRectFiller<S> {
     }
 }
 
-impl<S: Simd> Iterator for BlurredRoundedRectFiller<S> {
+impl<S: Simd, const REUSE_ROW: bool> Iterator for BlurredRoundedRectFiller<S, REUSE_ROW> {
     type Item = ShaderResultF32<S>;
 
     #[inline(always)]
@@ -79,7 +95,9 @@ impl<S: Simd> Iterator for BlurredRoundedRectFiller<S> {
     }
 }
 
-impl<S: Simd> crate::fine::Painter for BlurredRoundedRectFiller<S> {
+impl<S: Simd, const REUSE_ROW: bool> crate::fine::Painter
+    for BlurredRoundedRectFiller<S, REUSE_ROW>
+{
     fn paint_u8(mut self, buf: &mut [u8]) {
         self.a.simd.vectorize(
             #[inline(always)]
@@ -123,15 +141,23 @@ impl<S: Simd> crate::fine::Painter for BlurredRoundedRectFiller<S> {
 }
 
 #[derive(Debug)]
-struct AlphaCalculator<S: Simd> {
+struct AlphaCalculator<S: Simd, const REUSE_ROW: bool> {
     cur_pos: Point,
     x_advance: Vec2,
     y_advance: Vec2,
     r: SimdRoundedBlurredRect<S>,
     simd: S,
+    row: BlurRow<S>,
 }
 
-impl<S: Simd> AlphaCalculator<S> {
+#[derive(Debug)]
+struct BlurRow<S: Simd> {
+    y0: f32x8<S>,
+    y_power: f32x8<S>,
+    y_only_distance: Option<f32x8<S>>,
+}
+
+impl<S: Simd, const REUSE_ROW: bool> AlphaCalculator<S, REUSE_ROW> {
     fn new(
         start_pos: Point,
         x_advance: Vec2,
@@ -139,17 +165,28 @@ impl<S: Simd> AlphaCalculator<S> {
         r: SimdRoundedBlurredRect<S>,
         simd: S,
     ) -> Self {
+        let (y0, y_power) = if REUSE_ROW {
+            let y0 = r.y_distance(simd, start_pos.y, x_advance.y, y_advance.y);
+            (y0, y0.max(r.v0).powf(r.exponent))
+        } else {
+            (r.v0, r.v0)
+        };
         Self {
             cur_pos: start_pos,
             x_advance,
             y_advance,
             r,
             simd,
+            row: BlurRow {
+                y0,
+                y_power,
+                y_only_distance: None,
+            },
         }
     }
 }
 
-impl<S: Simd> Iterator for AlphaCalculator<S> {
+impl<S: Simd, const REUSE_ROW: bool> Iterator for AlphaCalculator<S, REUSE_ROW> {
     type Item = f32x8<S>;
 
     #[inline(always)]
@@ -160,24 +197,37 @@ impl<S: Simd> Iterator for AlphaCalculator<S> {
             self.x_advance.x as f32,
             self.y_advance.x as f32,
         );
-        let j = f32x8::splat_pos(
-            self.simd,
-            self.cur_pos.y as f32,
-            self.x_advance.y as f32,
-            self.y_advance.y as f32,
-        );
         let r = &self.r;
-
-        let y = j - r.v1 * r.height;
-        // Equivalent to r.r1 + y.abs() - (r.h * r.v1)
-        let y0 = r.r1 - r.h.mul_sub(r.v1, y.abs());
-        let y1 = y0.max(r.v0);
+        let y0 = if REUSE_ROW {
+            self.row.y0
+        } else {
+            r.y_distance(
+                self.simd,
+                self.cur_pos.y,
+                self.x_advance.y,
+                self.y_advance.y,
+            )
+        };
 
         let x = i - r.v1 * r.width;
         // Equivalent to r.r1 + x.abs() - (r.w * r.v1)
         let x0 = r.r1 - r.w.mul_sub(r.v1, x.abs());
         let x1 = x0.max(r.v0);
-        let d_pos = (x1.powf(r.exponent) + y1.powf(r.exponent)).powf(r.recip_exponent);
+        let d_pos = if REUSE_ROW && (0..8).all(|lane| x1[lane].to_bits() == 0) {
+            // A horizontal strip shares its Y terms. Across the middle of
+            // the rectangle, X contributes a zero power to the distance.
+            let row = &mut self.row;
+            *row.y_only_distance
+                .get_or_insert_with(|| (r.v0 + row.y_power).powf(r.recip_exponent))
+        } else {
+            let x_power = x1.powf(r.exponent);
+            let y_power = if REUSE_ROW {
+                self.row.y_power
+            } else {
+                y0.max(r.v0).powf(r.exponent)
+            };
+            (x_power + y_power).powf(r.recip_exponent)
+        };
         let d_neg = x0.max(y0).min(r.v0);
         let d = d_pos + d_neg - r.r1;
         let z = r.scale
@@ -207,6 +257,13 @@ struct SimdRoundedBlurredRect<S: Simd> {
 }
 
 impl<S: Simd> SimdRoundedBlurredRect<S> {
+    #[inline(always)]
+    fn y_distance(&self, simd: S, start_y: f64, step_x: f64, step_y: f64) -> f32x8<S> {
+        let y = f32x8::splat_pos(simd, start_y as f32, step_x as f32, step_y as f32);
+        let y = y - self.v1 * self.height;
+        self.r1 - self.h.mul_sub(self.v1, y.abs())
+    }
+
     fn new(encoded: &EncodedBlurredRoundedRectangle, s: S) -> Self {
         s.vectorize(
             #[inline(always)]
@@ -281,5 +338,70 @@ impl<S: Simd> FloatExt<S> for f32x8<S> {
         self[7] = self[7].powf(x);
 
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fine::Painter;
+    use crate::kurbo::{Affine, Rect};
+    use vello_common::blurred_rounded_rect::BlurredRoundedRectangle;
+    use vello_common::color::palette::css::REBECCA_PURPLE;
+    use vello_common::encode::{EncodeExt, EncodedPaint};
+    use vello_common::fearless_simd::{Level, dispatch};
+
+    #[test]
+    fn rounded_shadow_row_terms_match_per_pixel_calculation() {
+        dispatch!(Level::try_detect().unwrap_or(Level::baseline()), simd => {
+            check_rows(simd);
+        });
+    }
+
+    fn check_rows<S: Simd>(simd: S) {
+        let transforms = [
+            (Affine::IDENTITY, true),
+            (Affine::new([0.75, 0.0, 0.31, 1.25, 4.0, 3.0]), true),
+            (Affine::rotate(0.13), false),
+        ];
+        for (transform, uses_row) in transforms {
+            for width in [21.0, 104.0] {
+                for invert in [false, true] {
+                    let mut paints = alloc::vec::Vec::new();
+                    BlurredRoundedRectangle {
+                        rect: Rect::new(8.0, 8.0, width + 8.0, 42.0),
+                        color: REBECCA_PURPLE,
+                        radius: 10.0,
+                        std_dev: 3.5,
+                        invert,
+                    }
+                    .encode_into(&mut paints, transform, None);
+                    let [EncodedPaint::BlurredRoundedRect(rect)] = paints.as_slice() else {
+                        panic!("expected an encoded rounded shadow");
+                    };
+                    for y in [5.5, 11.5, 32.5, 44.5] {
+                        assert_eq!(can_reuse_shadow_row(rect, 0.5, y), uses_row);
+                        if !uses_row {
+                            continue;
+                        }
+                        let filler =
+                            || BlurredRoundedRectFiller::<_, true>::new(simd, rect, 0.5, y);
+                        let reference =
+                            || BlurredRoundedRectFiller::<_, false>::new(simd, rect, 0.5, y);
+                        let mut actual_u8 = [0; 512];
+                        let mut expected_u8 = [0; 512];
+                        filler().paint_u8(&mut actual_u8);
+                        reference().paint_u8(&mut expected_u8);
+                        assert_eq!(actual_u8, expected_u8);
+
+                        let mut actual_f32 = [0.0; 512];
+                        let mut expected_f32 = [0.0; 512];
+                        filler().paint_f32(&mut actual_f32);
+                        reference().paint_f32(&mut expected_f32);
+                        assert_eq!(actual_f32, expected_f32);
+                    }
+                }
+            }
+        }
     }
 }
