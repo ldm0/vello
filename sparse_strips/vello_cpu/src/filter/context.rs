@@ -1,45 +1,9 @@
 // Copyright 2026 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use alloc::{collections::BTreeMap, sync::Arc};
-use vello_common::{geometry::RectU16, pixmap::Pixmap};
-
-/// Retained effect pixels from one completed recording. The scene owner
-/// assigns the same ID only to effects with identical raster inputs.
-#[derive(Debug, Default)]
-pub struct RetainedFilterOutputs {
-    pub(crate) layers: BTreeMap<u64, (RectU16, Arc<Pixmap>)>,
-    mode: Option<crate::RenderMode>,
-    reused: usize,
-}
-
-impl RetainedFilterOutputs {
-    /// Number of filter layers reused during the last recording.
-    pub fn reused(&self) -> usize {
-        self.reused
-    }
-
-    /// Bytes of filter output pixels retained from the last recording.
-    pub fn retained_bytes(&self) -> usize {
-        self.layers
-            .values()
-            .map(|(_, layer)| usize::from(layer.width()) * usize::from(layer.height()) * 4)
-            .sum()
-    }
-
-    pub(crate) fn begin_recording(&mut self, mode: crate::RenderMode) {
-        self.reused = 0;
-        if self.mode != Some(mode) {
-            self.layers.clear();
-            self.mode = Some(mode);
-        }
-    }
-
-    pub(crate) fn reused_layer(&mut self) {
-        self.reused += 1;
-    }
-}
+use vello_common::pixmap::Pixmap;
 
 #[derive(Debug, Default)]
 pub(crate) struct FilterContext {
@@ -69,10 +33,6 @@ impl FilterContext {
             self.layers.resize_with(id + 1, || None);
         }
         self.layers[id] = Some(Arc::new(pixmap));
-    }
-
-    pub(crate) fn set_shared_layer(&mut self, id: usize, pixmap: Arc<Pixmap>) {
-        self.layers[id] = Some(pixmap);
     }
 
     pub(crate) fn filter_layer(&self, id: usize) -> Option<Arc<Pixmap>> {

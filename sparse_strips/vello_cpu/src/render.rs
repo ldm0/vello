@@ -13,7 +13,7 @@ use crate::text::{GlyphAtlasResources, GlyphRunBuilder};
 use glifo::GlyphPrepCache;
 
 use crate::dispatch::single_threaded::SingleThreadedDispatcher;
-use crate::filter::context::{FilterContext, RetainedFilterOutputs};
+use crate::filter::context::FilterContext;
 use crate::kurbo::{PathEl, Point};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -223,7 +223,6 @@ pub struct RenderContext {
     )]
     pub(crate) render_settings: RenderSettings,
     dispatcher: Box<dyn Dispatcher>,
-    next_filter_identity: Option<u64>,
 }
 
 /// Settings to apply to the render context.
@@ -284,7 +283,6 @@ impl RenderContext {
             width,
             height,
             dispatcher,
-            next_filter_identity: None,
             state: RenderState::default(),
             root_transforms: RootTransforms::default(),
             aliasing_threshold,
@@ -508,12 +506,6 @@ impl RenderContext {
         )
     }
 
-    /// Assign a caller-owned stable identity to the next layer if it has
-    /// a native filter. Consumed by that layer even if filters are disabled.
-    pub fn identify_next_filter(&mut self, identity: u64) {
-        self.next_filter_identity = Some(identity);
-    }
-
     /// Push a new layer with the given properties.
     ///
     /// Note that the mask, if provided, needs to have the same size as the render context. Otherwise,
@@ -544,10 +536,6 @@ impl RenderContext {
         let layer_transform = self
             .root_transforms
             .effective_path_transform(self.transforms());
-        let identity = self
-            .next_filter_identity
-            .take()
-            .filter(|_| filter.is_some());
         let filter_data = filter.map(|filter| FilterData::new(filter, layer_transform));
 
         // The important part! Let's say we have an element placed in a way such that
@@ -572,9 +560,6 @@ impl RenderContext {
             mask,
             filter_data,
         );
-        if let Some(identity) = identity {
-            self.dispatcher.tag_latest_filter(identity);
-        }
     }
 
     /// Push a new clip layer.
@@ -775,7 +760,6 @@ impl RenderContext {
     /// Reset the render context.
     pub fn reset(&mut self) {
         self.dispatcher.reset(self.width, self.height);
-        self.next_filter_identity = None;
         self.encoded_paints.clear();
         self.mask = None;
         self.root_transforms.reset();
@@ -870,14 +854,13 @@ impl RenderContext {
         resources.after_render();
     }
 
-    /// Finish a recording, reusing only the identified compatible filters.
-    pub fn into_recorded_raster_reusing(
+    /// Finish a recording and prepare its filter layers for repeated rasterization.
+    pub fn into_recorded_raster(
         self,
         mut resources: Resources,
         mode: RenderMode,
-        retained: Option<&mut RetainedFilterOutputs>,
     ) -> RecordedRaster {
-        let filters = self.prepare_filter_outputs(&mut resources, mode, retained);
+        let filters = self.prepare_filter_outputs(&mut resources, mode);
         RecordedRaster {
             scene: self,
             resources,
@@ -886,26 +869,15 @@ impl RenderContext {
         }
     }
 
-    fn prepare_filter_outputs(
-        &self,
-        resources: &mut Resources,
-        mode: RenderMode,
-        mut retained: Option<&mut RetainedFilterOutputs>,
-    ) -> FilterContext {
+    fn prepare_filter_outputs(&self, resources: &mut Resources, mode: RenderMode) -> FilterContext {
         assert!(
             !self.dispatcher.has_layers(),
             "some layers haven't been popped yet"
         );
         resources.before_render(mode);
-        if let Some(retained) = &mut retained {
-            retained.begin_recording(mode);
-        }
-        let mut filters = self.dispatcher.prepare_filters(
-            mode,
-            &self.encoded_paints,
-            &resources.image_registry,
-            retained,
-        );
+        let mut filters =
+            self.dispatcher
+                .prepare_filters(mode, &self.encoded_paints, &resources.image_registry);
         filters.release_scratch();
         filters
     }
@@ -1189,8 +1161,7 @@ mod tests {
             let mut full = Pixmap::new(width, height);
             let mut resources = Resources::new();
             scene.render(&mut full, &mut resources);
-            let recorded =
-                scene.into_recorded_raster_reusing(resources, RenderMode::OptimizeSpeed, None);
+            let recorded = scene.into_recorded_raster(resources, RenderMode::OptimizeSpeed);
 
             let mut crop = solid_pixmap(source.width() + 10, source.height() + 14, GRAY);
             recorded.render_with(&mut crop, settings);
@@ -1210,49 +1181,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn equal_filter_identity_reuses_pixels_and_changed_identity_rebuilds() {
-        use crate::{RenderMode, RenderSettings, RetainedFilterOutputs};
-        use vello_common::filter_effects::{Filter, FilterFunction};
-        let record = |identity, color, cache: &mut RetainedFilterOutputs| {
-            let mut scene = RenderContext::new_with(
-                96,
-                96,
-                RenderSettings {
-                    num_threads: 0,
-                    ..Default::default()
-                },
-            );
-            scene.identify_next_filter(identity);
-            scene.push_filter_layer(Filter::from_function(FilterFunction::Blur { radius: 12.0 }));
-            scene.set_paint(color);
-            scene.fill_rect(&Rect::new(15.25, 20.5, 84.5, 80.25));
-            scene.pop_layer();
-            scene.flush();
-            scene.into_recorded_raster_reusing(
-                Resources::new(),
-                RenderMode::OptimizeSpeed,
-                Some(cache),
-            )
-        };
-
-        let mut outputs = RetainedFilterOutputs::default();
-        let first = record(1, RED, &mut outputs);
-        assert_eq!(outputs.reused(), 0);
-        assert!(outputs.retained_bytes() > 0);
-        let second = record(1, RED, &mut outputs);
-        assert_eq!(outputs.reused(), 1);
-        let updated = record(2, BLUE, &mut outputs);
-        assert_eq!(outputs.reused(), 0);
-        let pixels = |recording: &super::RecordedRaster| {
-            let mut pixmap = Pixmap::new(96, 96);
-            recording.render_with(&mut pixmap, RasterizerSettings::default());
-            pixmap
-        };
-        assert_eq!(pixels(&first).data(), pixels(&second).data());
-        assert_ne!(pixels(&first).data(), pixels(&updated).data());
     }
 
     #[test]
