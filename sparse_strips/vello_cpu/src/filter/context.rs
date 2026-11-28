@@ -1,9 +1,81 @@
 // Copyright 2026 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use vello_common::pixmap::Pixmap;
+use alloc::{collections::BTreeMap, sync::Arc};
+use vello_common::{geometry::RectU16, pixmap::Pixmap};
+
+/// Effect pixels retained across recordings under a caller-supplied byte limit.
+/// Reuse an identity only when all its raster inputs are identical.
+#[derive(Debug, Default)]
+pub struct RetainedFilterOutputs {
+    layers: BTreeMap<u64, (RectU16, Arc<Pixmap>)>,
+    byte_limit: usize,
+    retained_bytes: usize,
+    mode: Option<crate::RenderMode>,
+    reused: usize,
+}
+
+impl RetainedFilterOutputs {
+    /// Set the limit on pixels that persist after rendering. The default
+    /// limit of zero disables retention. Shrinking the limit releases old
+    /// pixels if their total exceeds the new limit.
+    pub fn set_byte_limit(&mut self, byte_limit: usize) {
+        self.byte_limit = byte_limit;
+        if self.retained_bytes > byte_limit {
+            self.clear_layers();
+        }
+    }
+
+    /// Number of filter layers reused during the last recording.
+    pub fn reused(&self) -> usize {
+        self.reused
+    }
+
+    /// Bytes of filter output pixels retained from the last recording.
+    pub fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    pub(crate) fn begin_recording(&mut self, mode: crate::RenderMode) {
+        self.reused = 0;
+        if self.mode != Some(mode) {
+            self.clear_layers();
+            self.mode = Some(mode);
+        }
+    }
+
+    pub(crate) fn take_previous_layers(&mut self) -> BTreeMap<u64, (RectU16, Arc<Pixmap>)> {
+        self.retained_bytes = 0;
+        core::mem::take(&mut self.layers)
+    }
+
+    pub(crate) fn clear_layers(&mut self) {
+        self.layers.clear();
+        self.retained_bytes = 0;
+    }
+
+    pub(crate) fn store(&mut self, identity: u64, bounds: RectU16, pixels: Arc<Pixmap>) {
+        fn pixel_bytes(pixmap: &Pixmap) -> usize {
+            usize::from(pixmap.width())
+                .saturating_mul(usize::from(pixmap.height()))
+                .saturating_mul(4)
+        }
+
+        if let Some((_, old)) = self.layers.remove(&identity) {
+            self.retained_bytes -= pixel_bytes(&old);
+        }
+        let bytes = pixel_bytes(&pixels);
+        if bytes <= self.byte_limit - self.retained_bytes {
+            self.retained_bytes += bytes;
+            self.layers.insert(identity, (bounds, pixels));
+        }
+    }
+
+    pub(crate) fn reused_layer(&mut self) {
+        self.reused += 1;
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct FilterContext {
@@ -33,6 +105,10 @@ impl FilterContext {
             self.layers.resize_with(id + 1, || None);
         }
         self.layers[id] = Some(Arc::new(pixmap));
+    }
+
+    pub(crate) fn set_shared_layer(&mut self, id: usize, pixmap: Arc<Pixmap>) {
+        self.layers[id] = Some(pixmap);
     }
 
     pub(crate) fn filter_layer(&self, id: usize) -> Option<Arc<Pixmap>> {

@@ -5,7 +5,7 @@
 pub(crate) mod multi_threaded;
 pub(crate) mod single_threaded;
 
-use crate::filter::context::FilterContext;
+use crate::filter::context::{FilterContext, RetainedFilterOutputs};
 use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
 use crate::{RasterizerSettings, RenderMode};
@@ -68,12 +68,17 @@ pub(crate) trait Dispatcher: Debug + Send {
     fn pop_layer(&mut self);
     fn reset(&mut self, width: u16, height: u16);
     fn flush(&mut self);
+    fn tag_latest_filter(&mut self, _id: u64) {}
     fn prepare_filters(
         &self,
         _mode: RenderMode,
         _encoded_paints: &[EncodedPaint],
         _image_resolver: &dyn ImageResolver,
+        retained: Option<&mut RetainedFilterOutputs>,
     ) -> FilterContext {
+        if let Some(retained) = retained {
+            retained.clear_layers();
+        }
         FilterContext::new(0)
     }
     fn rasterize(

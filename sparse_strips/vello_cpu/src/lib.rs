@@ -167,6 +167,7 @@ pub mod fine;
 #[doc(hidden)]
 pub mod region;
 
+pub use filter::context::RetainedFilterOutputs;
 pub use render::{
     CompositeMode, PixelFormat, RasterizerSettings, RecordedRaster, RenderContext, RenderSettings,
     Resources,
