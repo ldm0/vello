@@ -5,9 +5,10 @@
 pub(crate) mod multi_threaded;
 pub(crate) mod single_threaded;
 
-use crate::RasterizerSettings;
+use crate::filter::context::{FilterContext, RetainedFilterOutputs};
 use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
+use crate::{RasterizerSettings, RenderMode};
 use core::fmt::Debug;
 use vello_common::encode::EncodedPaint;
 use vello_common::filter::FilterData;
@@ -67,6 +68,16 @@ pub(crate) trait Dispatcher: Debug + Send {
     fn pop_layer(&mut self);
     fn reset(&mut self, width: u16, height: u16);
     fn flush(&mut self);
+    fn tag_latest_filter(&mut self, _id: u64) {}
+    fn prepare_filters(
+        &self,
+        _mode: RenderMode,
+        _encoded_paints: &[EncodedPaint],
+        _image_resolver: &dyn ImageResolver,
+        _retained: Option<&mut RetainedFilterOutputs>,
+    ) -> FilterContext {
+        FilterContext::new(0)
+    }
     fn rasterize(
         &self,
         target: PixmapMut<'_>,
@@ -75,6 +86,7 @@ pub(crate) trait Dispatcher: Debug + Send {
         settings: RasterizerSettings,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
+        prepared_filters: Option<&FilterContext>,
     );
     fn is_multi_threaded(&self) -> bool;
 }
