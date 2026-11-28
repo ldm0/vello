@@ -20,7 +20,7 @@ pub(crate) use crate::fine::common::gradient::linear::SimdLinearKind;
 pub(crate) use crate::fine::common::gradient::radial::SimdRadialKind;
 pub(crate) use crate::fine::common::gradient::sweep::SimdSweepKind;
 use crate::fine::common::image::{FilteredImagePainter, NNImagePainter, PlainNNImagePainter};
-use crate::fine::common::rounded_blurred_rect::BlurredRoundedRectFiller;
+use crate::fine::common::rounded_blurred_rect::{BlurredRoundedRectFiller, can_reuse_shadow_row};
 use crate::peniko::{BlendMode, ImageQuality};
 use crate::region::Region;
 use crate::util::EncodedImageExt;
@@ -374,7 +374,7 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     ///
     /// Efficiently renders rounded rectangles with gaussian blur applied,
     /// computing the blur analytically rather than as a post-process.
-    fn blurred_rounded_rectangle_painter(
+    fn blurred_rounded_rectangle_painter<const REUSE_ROW: bool>(
         simd: S,
         rect: &EncodedBlurredRoundedRectangle,
         start_x: f64,
@@ -382,7 +382,7 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     ) -> impl Painter {
         simd.vectorize(
             #[inline(always)]
-            || BlurredRoundedRectFiller::new(simd, rect, start_x, start_y),
+            || BlurredRoundedRectFiller::<S, REUSE_ROW>::new(simd, rect, start_x, start_y),
         )
     }
     /// Apply a mask to the destination buffer.
@@ -930,10 +930,22 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
 
         match encoded_paint {
             EncodedPaint::BlurredRoundedRect(rect) => {
-                fill_complex_paint!(
-                    true,
-                    T::blurred_rounded_rectangle_painter(simd, rect, sampler_x, sampler_y)
-                );
+                // Select the specialized loop once per strip.
+                if can_reuse_shadow_row(rect, sampler_x, sampler_y) {
+                    fill_complex_paint!(
+                        true,
+                        T::blurred_rounded_rectangle_painter::<true>(
+                            simd, rect, sampler_x, sampler_y
+                        )
+                    );
+                } else {
+                    fill_complex_paint!(
+                        true,
+                        T::blurred_rounded_rectangle_painter::<false>(
+                            simd, rect, sampler_x, sampler_y
+                        )
+                    );
+                }
             }
             EncodedPaint::Gradient(gradient) => {
                 // Note that we are calculating the t values first, store them in a separate
