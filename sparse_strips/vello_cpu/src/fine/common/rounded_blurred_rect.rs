@@ -129,6 +129,14 @@ struct AlphaCalculator<S: Simd> {
     y_advance: Vec2,
     r: SimdRoundedBlurredRect<S>,
     simd: S,
+    row: Option<BlurRow<S>>,
+}
+
+#[derive(Debug)]
+struct BlurRow<S: Simd> {
+    y0: f32x8<S>,
+    y_power: f32x8<S>,
+    y_only_distance: Option<f32x8<S>>,
 }
 
 impl<S: Simd> AlphaCalculator<S> {
@@ -139,12 +147,28 @@ impl<S: Simd> AlphaCalculator<S> {
         r: SimdRoundedBlurredRect<S>,
         simd: S,
     ) -> Self {
+        let row = (x_advance.y == 0.0
+            && start_pos.y.is_finite()
+            && y_advance.y.is_finite()
+            && r.exponent > 0.0
+            && r.exponent.is_finite()
+            && r.recip_exponent > 0.0
+            && r.recip_exponent.is_finite())
+        .then(|| {
+            let (y0, y_power) = r.y_terms(simd, start_pos.y, x_advance.y, y_advance.y);
+            BlurRow {
+                y0,
+                y_power,
+                y_only_distance: None,
+            }
+        });
         Self {
             cur_pos: start_pos,
             x_advance,
             y_advance,
             r,
             simd,
+            row,
         }
     }
 }
@@ -160,24 +184,33 @@ impl<S: Simd> Iterator for AlphaCalculator<S> {
             self.x_advance.x as f32,
             self.y_advance.x as f32,
         );
-        let j = f32x8::splat_pos(
-            self.simd,
-            self.cur_pos.y as f32,
-            self.x_advance.y as f32,
-            self.y_advance.y as f32,
-        );
         let r = &self.r;
-
-        let y = j - r.v1 * r.height;
-        // Equivalent to r.r1 + y.abs() - (r.h * r.v1)
-        let y0 = r.r1 - r.h.mul_sub(r.v1, y.abs());
-        let y1 = y0.max(r.v0);
+        let (y0, y_power) = self.row.as_ref().map_or_else(
+            || {
+                r.y_terms(
+                    self.simd,
+                    self.cur_pos.y,
+                    self.x_advance.y,
+                    self.y_advance.y,
+                )
+            },
+            |row| (row.y0, row.y_power),
+        );
 
         let x = i - r.v1 * r.width;
         // Equivalent to r.r1 + x.abs() - (r.w * r.v1)
         let x0 = r.r1 - r.w.mul_sub(r.v1, x.abs());
         let x1 = x0.max(r.v0);
-        let d_pos = (x1.powf(r.exponent) + y1.powf(r.exponent)).powf(r.recip_exponent);
+        let d_pos = if let Some(row) = &mut self.row
+            && (0..8).all(|lane| x1[lane].to_bits() == 0)
+        {
+            // A horizontal strip shares its Y terms. Across the middle of
+            // the rectangle, X contributes a zero power to the distance.
+            *row.y_only_distance
+                .get_or_insert_with(|| (r.v0 + y_power).powf(r.recip_exponent))
+        } else {
+            (x1.powf(r.exponent) + y_power).powf(r.recip_exponent)
+        };
         let d_neg = x0.max(y0).min(r.v0);
         let d = d_pos + d_neg - r.r1;
         let z = r.scale
@@ -207,6 +240,14 @@ struct SimdRoundedBlurredRect<S: Simd> {
 }
 
 impl<S: Simd> SimdRoundedBlurredRect<S> {
+    #[inline(always)]
+    fn y_terms(&self, simd: S, start_y: f64, step_x: f64, step_y: f64) -> (f32x8<S>, f32x8<S>) {
+        let y = f32x8::splat_pos(simd, start_y as f32, step_x as f32, step_y as f32);
+        let y = y - self.v1 * self.height;
+        let y0 = self.r1 - self.h.mul_sub(self.v1, y.abs());
+        (y0, y0.max(self.v0).powf(self.exponent))
+    }
+
     fn new(encoded: &EncodedBlurredRoundedRectangle, s: S) -> Self {
         s.vectorize(
             #[inline(always)]
