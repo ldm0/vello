@@ -324,3 +324,67 @@ impl<S: Simd> FloatExt<S> for f32x8<S> {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fine::Painter;
+    use crate::kurbo::{Affine, Rect};
+    use vello_common::blurred_rounded_rect::BlurredRoundedRectangle;
+    use vello_common::color::palette::css::REBECCA_PURPLE;
+    use vello_common::encode::{EncodeExt, EncodedPaint};
+    use vello_common::fearless_simd::{Level, dispatch};
+
+    #[test]
+    fn rounded_shadow_row_terms_match_per_pixel_calculation() {
+        dispatch!(Level::try_detect().unwrap_or(Level::baseline()), simd => {
+            check_rows(simd);
+        });
+    }
+
+    fn check_rows<S: Simd>(simd: S) {
+        let transforms = [
+            (Affine::IDENTITY, true),
+            (Affine::new([0.75, 0.0, 0.31, 1.25, 4.0, 3.0]), true),
+            (Affine::rotate(0.13), false),
+        ];
+        for (transform, uses_row) in transforms {
+            for width in [21.0, 104.0] {
+                for invert in [false, true] {
+                    let mut paints = alloc::vec::Vec::new();
+                    BlurredRoundedRectangle {
+                        rect: Rect::new(8.0, 8.0, width + 8.0, 42.0),
+                        color: REBECCA_PURPLE,
+                        radius: 10.0,
+                        std_dev: 3.5,
+                        invert,
+                    }
+                    .encode_into(&mut paints, transform, None);
+                    let [EncodedPaint::BlurredRoundedRect(rect)] = paints.as_slice() else {
+                        panic!("expected an encoded rounded shadow");
+                    };
+                    for y in [5.5, 11.5, 32.5, 44.5] {
+                        let filler = || BlurredRoundedRectFiller::new(simd, rect, 0.5, y);
+                        let reference = || {
+                            let mut filler = filler();
+                            assert_eq!(filler.alpha_calculator.row.is_some(), uses_row);
+                            filler.alpha_calculator.row = None;
+                            filler
+                        };
+                        let mut actual_u8 = [0; 512];
+                        let mut expected_u8 = [0; 512];
+                        filler().paint_u8(&mut actual_u8);
+                        reference().paint_u8(&mut expected_u8);
+                        assert_eq!(actual_u8, expected_u8);
+
+                        let mut actual_f32 = [0.0; 512];
+                        let mut expected_f32 = [0.0; 512];
+                        filler().paint_f32(&mut actual_f32);
+                        reference().paint_f32(&mut expected_f32);
+                        assert_eq!(actual_f32, expected_f32);
+                    }
+                }
+            }
+        }
+    }
+}
