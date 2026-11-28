@@ -4,13 +4,14 @@
 use crate::coarse::CommandBucketer;
 use crate::coarse::depth::DepthBuffer;
 use crate::dispatch::Dispatcher;
-use crate::filter::context::FilterContext;
+use crate::filter::context::{FilterContext, RetainedFilterOutputs};
 use crate::fine::{Fine, FineKernel, FineRenderParams, FineResources, rasterize_region};
 use crate::kurbo::{Affine, BezPath, Rect, Stroke};
 use crate::peniko::{BlendMode, Fill};
 use crate::record::RecordedFill;
 use crate::region::Regions;
 use crate::{CompositeMode, RasterizerSettings};
+use alloc::collections::BTreeMap;
 use core::cell::RefCell;
 use vello_common::encode::EncodedPaint;
 use vello_common::fearless_simd::{Level, Simd};
@@ -35,6 +36,7 @@ pub(crate) struct SingleThreadedDispatcher {
     viewport: ViewportState,
     /// Recorder for root and filter-layer command streams, plus layer metadata.
     recorder: CommandRecorder<RecordedFill>,
+    filter_ids: BTreeMap<u32, u64>,
     /// Storage for generated strips and alpha coverage data.
     strip_storage: StripStorage,
     /// SIMD level for fearless SIMD dispatch.
@@ -53,6 +55,7 @@ impl SingleThreadedDispatcher {
             bucketer: RefCell::new(CommandBucketer::from_wh(width, height)),
             viewport: ViewportState::new(width, height, level),
             recorder: CommandRecorder::new(width, height),
+            filter_ids: BTreeMap::new(),
             strip_storage: StripStorage::new(GenerationMode::Append),
             level,
         }
@@ -115,8 +118,12 @@ impl SingleThreadedDispatcher {
         let filters = match prepared_filters {
             Some(filters) => filters,
             None => {
-                generated =
-                    self.rasterize_filter_layers::<S, F>(simd, encoded_paints, image_resolver);
+                generated = self.rasterize_filter_layers::<S, F>(
+                    simd,
+                    encoded_paints,
+                    image_resolver,
+                    None,
+                );
                 &generated
             }
         };
@@ -221,7 +228,12 @@ impl SingleThreadedDispatcher {
         simd: S,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
+        mut retained: Option<&mut RetainedFilterOutputs>,
     ) -> FilterContext {
+        let mut previous = retained
+            .as_mut()
+            .map(|retained| retained.take_previous_layers())
+            .unwrap_or_default();
         let mut filter_ctx = FilterContext::new(self.recorder.layers.len());
         // We record filter layers upon "push", so nested filter layers get added after their
         // parents. Subsequent sibling filter layers also get added after the previous layer they
@@ -237,6 +249,19 @@ impl SingleThreadedDispatcher {
             };
             let pixmap_bbox = placement.pixmap_bbox;
             if pixmap_bbox.is_empty() {
+                continue;
+            }
+
+            let identity = self.filter_ids.get(&id).copied();
+            if let Some(identity) = identity
+                && let Some((previous_bounds, pixels)) = previous.remove(&identity)
+                && previous_bounds == pixmap_bbox
+            {
+                filter_ctx.set_shared_layer(id as usize, pixels.clone());
+                if let Some(retained) = &mut retained {
+                    retained.store(identity, pixmap_bbox, pixels);
+                    retained.reused_layer();
+                }
                 continue;
             }
 
@@ -274,6 +299,12 @@ impl SingleThreadedDispatcher {
             // save_filtered_layer_debug(&pixmap, id);
 
             filter_ctx.set_layer(id as usize, pixmap);
+            if let Some(retained) = &mut retained
+                && let Some(identity) = identity
+                && let Some(pixels) = filter_ctx.filter_layer(id as usize)
+            {
+                retained.store(identity, pixmap_bbox, pixels);
+            }
         }
 
         filter_ctx
@@ -415,6 +446,7 @@ impl Dispatcher for SingleThreadedDispatcher {
     fn reset(&mut self, width: u16, height: u16) {
         // Bucketer will be reset on demand, so no need to reset it here.
         self.recorder.reset(width, height);
+        self.filter_ids.clear();
         self.strip_storage.clear();
         self.viewport.reset(width, height);
     }
@@ -423,30 +455,37 @@ impl Dispatcher for SingleThreadedDispatcher {
         // No-op for single-threaded dispatcher (no work queue to flush).
     }
 
+    fn tag_latest_filter(&mut self, identity: u64) {
+        if let Some(&layer) = self.recorder.filter_layers.last() {
+            self.filter_ids.insert(layer, identity);
+        }
+    }
+
     fn prepare_filters(
         &self,
         mode: crate::RenderMode,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
+        retained: Option<&mut RetainedFilterOutputs>,
     ) -> FilterContext {
         use vello_common::fearless_simd::dispatch;
         #[cfg(all(feature = "u8_pipeline", not(feature = "f32_pipeline")))]
         {
             let _ = mode;
-            dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::U8Kernel>(simd, encoded_paints, image_resolver))
+            dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::U8Kernel>(simd, encoded_paints, image_resolver, retained))
         }
         #[cfg(all(feature = "f32_pipeline", not(feature = "u8_pipeline")))]
         {
             let _ = mode;
-            dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::F32Kernel>(simd, encoded_paints, image_resolver))
+            dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::F32Kernel>(simd, encoded_paints, image_resolver, retained))
         }
         #[cfg(all(feature = "u8_pipeline", feature = "f32_pipeline"))]
         match mode {
             crate::RenderMode::OptimizeSpeed => {
-                dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::U8Kernel>(simd, encoded_paints, image_resolver))
+                dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::U8Kernel>(simd, encoded_paints, image_resolver, retained))
             }
             crate::RenderMode::OptimizeQuality => {
-                dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::F32Kernel>(simd, encoded_paints, image_resolver))
+                dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::F32Kernel>(simd, encoded_paints, image_resolver, retained))
             }
         }
     }
