@@ -13,6 +13,7 @@ use crate::text::{GlyphAtlasResources, GlyphRunBuilder};
 use glifo::GlyphPrepCache;
 
 use crate::dispatch::single_threaded::SingleThreadedDispatcher;
+use crate::filter::context::FilterContext;
 use crate::kurbo::{PathEl, Point};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -24,6 +25,7 @@ use vello_common::encode::{EncodeExt, EncodedPaint};
 use vello_common::fearless_simd::Level;
 use vello_common::filter::FilterData;
 use vello_common::filter_effects::Filter;
+use vello_common::geometry::RectU16;
 use vello_common::kurbo::{Affine, BezPath, Rect, Stroke};
 use vello_common::mask::Mask;
 use vello_common::paint::{ImageId, ImageResolver, Paint, PaintType, Tint};
@@ -31,6 +33,7 @@ use vello_common::peniko::color::palette::css::BLACK;
 use vello_common::peniko::{BlendMode, Fill};
 use vello_common::pixmap::{Pixmap, PixmapMut};
 use vello_common::render_state::RenderState;
+use vello_common::tile::Tile;
 use vello_common::transforms::{RootTransforms, Transforms};
 use vello_common::util::is_axis_aligned;
 
@@ -135,6 +138,16 @@ pub struct RasterizerSettings {
     ///
     /// See [`RenderContext::render_with`] for more information.
     pub offset: (u16, u16),
+    /// Optional rectangle in recorded scene coordinates. The left and top
+    /// edges must be aligned to the backend tile dimensions.
+    pub source_region: Option<RectU16>,
+}
+
+impl RasterizerSettings {
+    pub(crate) fn source_region(self, width: u16, height: u16) -> RectU16 {
+        self.source_region
+            .unwrap_or(RectU16::new(0, 0, width, height))
+    }
 }
 
 impl Default for RasterizerSettings {
@@ -144,7 +157,41 @@ impl Default for RasterizerSettings {
             composite_mode: CompositeMode::Replace,
             pixel_format: PixelFormat::Rgba8,
             offset: (0, 0),
+            source_region: None,
         }
+    }
+}
+
+/// An immutable recording and its prepared resources. The owner can raster
+/// any of its source regions until it replaces the recording.
+#[derive(Debug)]
+pub struct RecordedRaster {
+    scene: RenderContext,
+    resources: Resources,
+    mode: RenderMode,
+    filters: FilterContext,
+}
+
+impl RecordedRaster {
+    /// Rasterize a region of the retained scene into its destination pixmap.
+    pub fn render_with<'a>(
+        &self,
+        target: impl Into<PixmapMut<'a>>,
+        mut settings: RasterizerSettings,
+    ) {
+        settings.render_mode = self.mode;
+        self.scene.rasterize_to(
+            target.into(),
+            &self.resources,
+            settings,
+            Some(&self.filters),
+        );
+    }
+}
+
+impl Drop for RecordedRaster {
+    fn drop(&mut self) {
+        self.resources.after_render();
     }
 }
 
@@ -803,10 +850,59 @@ impl RenderContext {
         );
 
         resources.before_render(settings.render_mode);
-        let mut target = target.into();
+        self.rasterize_to(target.into(), resources, settings, None);
+        resources.after_render();
+    }
+
+    /// Finish a recording and prepare its filter layers for repeated rasterization.
+    pub fn into_recorded_raster(
+        self,
+        mut resources: Resources,
+        mode: RenderMode,
+    ) -> RecordedRaster {
+        let filters = self.prepare_filter_outputs(&mut resources, mode);
+        RecordedRaster {
+            scene: self,
+            resources,
+            mode,
+            filters,
+        }
+    }
+
+    fn prepare_filter_outputs(&self, resources: &mut Resources, mode: RenderMode) -> FilterContext {
+        assert!(
+            !self.dispatcher.has_layers(),
+            "some layers haven't been popped yet"
+        );
+        resources.before_render(mode);
+        let mut filters =
+            self.dispatcher
+                .prepare_filters(mode, &self.encoded_paints, &resources.image_registry);
+        filters.release_scratch();
+        filters
+    }
+
+    fn rasterize_to(
+        &self,
+        mut target: PixmapMut<'_>,
+        resources: &Resources,
+        settings: RasterizerSettings,
+        prepared_filters: Option<&FilterContext>,
+    ) {
+        if let Some(region) = settings.source_region {
+            assert!(
+                !region.is_empty()
+                    && region.x1 <= self.width
+                    && region.y1 <= self.height
+                    && region.x0 % Tile::WIDTH == 0
+                    && region.y0 % Tile::HEIGHT == 0,
+                "source region must be nonempty, within the scene and tile-aligned at its origin",
+            );
+        }
+        let region = settings.source_region(self.width, self.height);
         let target_fully_covered = settings.offset == (0, 0)
-            && self.width >= target.width()
-            && self.height >= target.height();
+            && region.width() >= target.width()
+            && region.height() >= target.height();
         // If the scene covers the whole pixmap than packing will take care
         // of clearing everything anyway, so no reason to clear it explicitly
         // here.
@@ -821,13 +917,8 @@ impl RenderContext {
             settings,
             &self.encoded_paints,
             &resources.image_registry,
+            prepared_filters,
         );
-        // TODO: We need to figure something out here API-wise. At the moment, the user can
-        // theoretically rasterize the same `RenderContext` multiple times without resetting in-between.
-        // However, if glyph caching is enabled, this method call could now evict that were previously
-        // assumed to exist in `RenderContext`, meaning that if the user rasterizes the same `RenderContext`
-        // again without resetting it, some of the cached glyphs might be stale and not exist anymore.
-        resources.after_render();
     }
 
     /// Return the width of the scene.
@@ -1020,6 +1111,76 @@ mod tests {
         ctx.push_clip_layer(&Rect::new(20.0, 20.0, 180.0, 180.0).to_path(0.1));
         ctx.pop_layer();
         ctx.flush();
+    }
+
+    #[test]
+    fn recorded_source_region_matches_full_scene_with_destination_padding() {
+        use crate::{RenderMode, RenderSettings};
+        use vello_common::filter_effects::{Filter, FilterFunction};
+        use vello_common::geometry::RectU16;
+
+        let (width, height) = (128, 132);
+        // Near the left and upper edges the visible pixels depend on filter
+        // inputs outside the requested source region.
+        let source = RectU16::new(Tile::WIDTH * 4, Tile::HEIGHT * 9, 99, 106);
+        let offset = (5, 7);
+        let settings = RasterizerSettings {
+            source_region: Some(source),
+            offset,
+            ..Default::default()
+        };
+
+        for threads in [0, 2] {
+            let mut scene = RenderContext::new_with(
+                width,
+                height,
+                RenderSettings {
+                    num_threads: threads,
+                    ..Default::default()
+                },
+            );
+            scene.set_paint(RED);
+            scene.fill_rect(&Rect::new(0.25, 2.75, 111.5, 104.125));
+            // Spatial filters use the existing single-threaded painter.
+            if threads == 0 {
+                scene.push_filter_layer(Filter::from_function(FilterFunction::Blur {
+                    radius: 17.0,
+                }));
+            }
+            scene.set_paint(BLUE);
+            scene.fill_path(
+                &Rect::new(1.375, 23.25, 92.125, 97.75)
+                    .to_rounded_rect(12.75)
+                    .to_path(0.1),
+            );
+            if threads == 0 {
+                scene.pop_layer();
+            }
+            scene.flush();
+
+            let mut full = Pixmap::new(width, height);
+            let mut resources = Resources::new();
+            scene.render(&mut full, &mut resources);
+            let recorded = scene.into_recorded_raster(resources, RenderMode::OptimizeSpeed);
+
+            let mut crop = solid_pixmap(source.width() + 10, source.height() + 14, GRAY);
+            recorded.render_with(&mut crop, settings);
+            for y in 0..crop.height() {
+                for x in 0..crop.width() {
+                    let expected = match (x.checked_sub(offset.0), y.checked_sub(offset.1)) {
+                        (Some(x), Some(y)) if x < source.width() && y < source.height() => {
+                            full.sample(source.x0 + x, source.y0 + y)
+                        }
+                        _ => transparent_pixel(),
+                    };
+                    assert_eq!(
+                        crop.sample(x, y),
+                        expected,
+                        "threads={threads}, pixel ({x}, {y})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

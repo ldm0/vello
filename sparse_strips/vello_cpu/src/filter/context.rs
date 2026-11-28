@@ -20,6 +20,10 @@ impl FilterContext {
         }
     }
 
+    pub(crate) fn release_scratch(&mut self) {
+        self.scratch = ScratchBuffer::new();
+    }
+
     pub(crate) fn scratch(&mut self) -> &mut ScratchBuffer {
         &mut self.scratch
     }

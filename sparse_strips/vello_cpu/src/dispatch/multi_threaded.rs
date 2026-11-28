@@ -397,7 +397,8 @@ impl MultiThreadedDispatcher {
     ) {
         let mut bucketer = self.bucketer.lock().unwrap();
         let filters = FilterContext::new(0);
-        bucketer.reset(RectU16::new(0, 0, scene_width, scene_height));
+        let viewport = settings.source_region(scene_width, scene_height);
+        bucketer.reset(viewport);
         bucketer.bucket_commands(
             &self.recorder.nodes,
             &self.recorder.draws,
@@ -418,7 +419,7 @@ impl MultiThreadedDispatcher {
                 image_resolver,
             };
             let params = FineRenderParams {
-                scene_size: (scene_width, scene_height),
+                scene_size: (viewport.width(), viewport.height()),
                 target_offset: settings.offset,
             };
 
@@ -642,6 +643,7 @@ impl Dispatcher for MultiThreadedDispatcher {
         settings: RasterizerSettings,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
+        _prepared_filters: Option<&FilterContext>,
     ) {
         assert!(self.flushed, "attempted to rasterize before flushing");
 

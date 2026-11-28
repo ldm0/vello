@@ -71,10 +71,11 @@ impl SingleThreadedDispatcher {
         settings: RasterizerSettings,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
+        prepared_filters: Option<&FilterContext>,
     ) {
         use crate::fine::F32Kernel;
         use vello_common::fearless_simd::dispatch;
-        dispatch!(self.level, simd => self.rasterize_with::<_, F32Kernel>(simd, target, scene_width, scene_height, settings, encoded_paints, image_resolver));
+        dispatch!(self.level, simd => self.rasterize_with::<_, F32Kernel>(simd, target, scene_width, scene_height, settings, encoded_paints, image_resolver, prepared_filters));
     }
 
     /// Rasterizes the scene using u8 precision (fast).
@@ -90,10 +91,11 @@ impl SingleThreadedDispatcher {
         settings: RasterizerSettings,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
+        prepared_filters: Option<&FilterContext>,
     ) {
         use crate::fine::U8Kernel;
         use vello_common::fearless_simd::dispatch;
-        dispatch!(self.level, simd => self.rasterize_with::<_, U8Kernel>(simd, target, scene_width, scene_height, settings, encoded_paints, image_resolver));
+        dispatch!(self.level, simd => self.rasterize_with::<_, U8Kernel>(simd, target, scene_width, scene_height, settings, encoded_paints, image_resolver, prepared_filters));
     }
 
     // Note: We purposefully don't add `vectorize` to each of these helpers,
@@ -107,19 +109,29 @@ impl SingleThreadedDispatcher {
         settings: RasterizerSettings,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
+        prepared_filters: Option<&FilterContext>,
     ) {
-        let filters = self.rasterize_filter_layers::<S, F>(simd, encoded_paints, image_resolver);
+        let generated;
+        let filters = match prepared_filters {
+            Some(filters) => filters,
+            None => {
+                generated =
+                    self.rasterize_filter_layers::<S, F>(simd, encoded_paints, image_resolver);
+                &generated
+            }
+        };
         let use_src_over = settings.composite_mode == CompositeMode::SrcOver;
+        let viewport = settings.source_region(scene_width, scene_height);
         let params = FineRenderParams {
-            scene_size: (scene_width, scene_height),
+            scene_size: (viewport.width(), viewport.height()),
             target_offset: settings.offset,
         };
 
         self.bucket_and_rasterize::<S, F>(
             simd,
             &self.recorder.nodes,
-            RectU16::new(0, 0, scene_width, scene_height),
-            &filters,
+            viewport,
+            filters,
             target,
             params,
             use_src_over,
@@ -210,7 +222,6 @@ impl SingleThreadedDispatcher {
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
     ) -> FilterContext {
-        // TODO: Reuse across frames so that pixmaps can be reused.
         let mut filter_ctx = FilterContext::new(self.recorder.layers.len());
         // We record filter layers upon "push", so nested filter layers get added after their
         // parents. Subsequent sibling filter layers also get added after the previous layer they
@@ -412,6 +423,34 @@ impl Dispatcher for SingleThreadedDispatcher {
         // No-op for single-threaded dispatcher (no work queue to flush).
     }
 
+    fn prepare_filters(
+        &self,
+        mode: crate::RenderMode,
+        encoded_paints: &[EncodedPaint],
+        image_resolver: &dyn ImageResolver,
+    ) -> FilterContext {
+        use vello_common::fearless_simd::dispatch;
+        #[cfg(all(feature = "u8_pipeline", not(feature = "f32_pipeline")))]
+        {
+            let _ = mode;
+            dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::U8Kernel>(simd, encoded_paints, image_resolver))
+        }
+        #[cfg(all(feature = "f32_pipeline", not(feature = "u8_pipeline")))]
+        {
+            let _ = mode;
+            dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::F32Kernel>(simd, encoded_paints, image_resolver))
+        }
+        #[cfg(all(feature = "u8_pipeline", feature = "f32_pipeline"))]
+        match mode {
+            crate::RenderMode::OptimizeSpeed => {
+                dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::U8Kernel>(simd, encoded_paints, image_resolver))
+            }
+            crate::RenderMode::OptimizeQuality => {
+                dispatch!(self.level, simd => self.rasterize_filter_layers::<_, crate::fine::F32Kernel>(simd, encoded_paints, image_resolver))
+            }
+        }
+    }
+
     fn rasterize(
         &self,
         target: PixmapMut<'_>,
@@ -420,6 +459,7 @@ impl Dispatcher for SingleThreadedDispatcher {
         settings: RasterizerSettings,
         encoded_paints: &[EncodedPaint],
         image_resolver: &dyn ImageResolver,
+        prepared_filters: Option<&FilterContext>,
     ) {
         // If only the u8 pipeline is enabled, then use it.
         #[cfg(all(feature = "u8_pipeline", not(feature = "f32_pipeline")))]
@@ -431,6 +471,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                 settings,
                 encoded_paints,
                 image_resolver,
+                prepared_filters,
             );
         }
 
@@ -444,6 +485,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                 settings,
                 encoded_paints,
                 image_resolver,
+                prepared_filters,
             );
         }
 
@@ -459,6 +501,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                     settings,
                     encoded_paints,
                     image_resolver,
+                    prepared_filters,
                 );
             }
             crate::RenderMode::OptimizeQuality => {
@@ -470,6 +513,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                     settings,
                     encoded_paints,
                     image_resolver,
+                    prepared_filters,
                 );
             }
         }
@@ -485,6 +529,7 @@ impl Dispatcher for SingleThreadedDispatcher {
                 settings,
                 encoded_paints,
                 image_resolver,
+                prepared_filters,
             );
         }
     }
