@@ -150,6 +150,7 @@ extern crate std;
 #[cfg(all(not(feature = "u8_pipeline"), not(feature = "f32_pipeline")))]
 compile_error!("vello_cpu must have at least one of the u8 or f32 pipelines enabled");
 
+mod mask_rasterizer;
 mod render;
 
 mod coarse;
@@ -167,6 +168,7 @@ pub mod fine;
 #[doc(hidden)]
 pub mod region;
 
+pub use mask_rasterizer::MaskRasterizer;
 pub use render::{
     CompositeMode, PixelFormat, RasterizerSettings, RenderContext, RenderSettings, Resources,
 };
@@ -178,7 +180,7 @@ pub use glifo::Glyph;
 pub use text::{CpuGlyphRunBackend, GlyphRunBuilder};
 pub use vello_common::fearless_simd::Level;
 pub use vello_common::mask::Mask;
-pub use vello_common::paint::{Image, ImageSource, Paint, PaintType};
+pub use vello_common::paint::{Image, ImageSource, Paint, PaintType, Tint, TintMode};
 pub use vello_common::pixmap::{Pixmap, PixmapMut};
 pub use vello_common::{color, kurbo, peniko};
 

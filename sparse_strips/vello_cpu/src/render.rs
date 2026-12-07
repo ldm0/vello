@@ -1001,6 +1001,82 @@ mod tests {
         )
     }
 
+    #[test]
+    fn sampled_alpha_mask_matches_tinted_rgba() {
+        use crate::kurbo::Affine;
+        use crate::peniko::{Blob, ImageBrush, ImageQuality, ImageSampler};
+        use crate::{ImageSource, Mask, RenderMode, Tint, TintMode};
+        use alloc::sync::Arc;
+
+        let alpha = Blob::new(Arc::new(vec![
+            0, 7, 240, 255, 60, 170, 64, 13, 253, 21, 21, 98,
+        ]));
+        let pixmap = Pixmap::from_parts(
+            alpha
+                .data()
+                .iter()
+                .map(|&a| PremulRgba8::from_u8_array([a; 4]))
+                .collect(),
+            4,
+            3,
+        );
+        let mask = Mask::from_shared_parts(alpha.clone(), 4, 3);
+        assert_eq!(alpha.data().as_ptr(), mask.data().as_ptr());
+        let pixmap = ImageSource::Pixmap(Arc::new(pixmap));
+        let mask = ImageSource::AlphaMask(mask);
+
+        let modes = [
+            #[cfg(feature = "u8_pipeline")]
+            RenderMode::OptimizeSpeed,
+            #[cfg(feature = "f32_pipeline")]
+            RenderMode::OptimizeQuality,
+        ];
+        for render_mode in modes {
+            for quality in [ImageQuality::Low, ImageQuality::Medium, ImageQuality::High] {
+                for rotation in [0.0, 0.32] {
+                    let render = |image: ImageSource| {
+                        let mut context = RenderContext::new(44, 38);
+                        context.set_paint(ImageBrush {
+                            image,
+                            sampler: ImageSampler {
+                                quality,
+                                ..Default::default()
+                            },
+                        });
+                        context.set_tint(Some(Tint {
+                            color: crate::peniko::Color::new([0.18, 0.61, 0.79, 0.55]),
+                            mode: TintMode::AlphaMask,
+                        }));
+                        context.set_transform(
+                            Affine::translate((8.4, 5.2))
+                                * Affine::rotate(rotation)
+                                * Affine::scale_non_uniform(5.0, 4.0),
+                        );
+                        context.fill_rect(&Rect::new(0.0, 0.0, 4.0, 3.0));
+                        context.flush();
+                        let mut output = Pixmap::new(44, 38);
+                        context.render_with(
+                            &mut output,
+                            &mut Resources::new(),
+                            RasterizerSettings {
+                                render_mode,
+                                ..Default::default()
+                            },
+                        );
+                        output
+                    };
+                    let a8 = render(mask.clone());
+                    let rgba = render(pixmap.clone());
+                    assert!(a8.data().iter().any(|pixel| pixel.a > 0));
+                    assert!(
+                        a8.data() == rgba.data(),
+                        "{render_mode:?}, {quality:?}, {rotation}"
+                    );
+                }
+            }
+        }
+    }
+
     fn red_rect_context(width: u16, height: u16, rect: Rect) -> RenderContext {
         let mut ctx = RenderContext::new(width, height);
         ctx.set_paint(RED);

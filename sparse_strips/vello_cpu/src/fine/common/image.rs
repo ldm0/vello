@@ -6,8 +6,25 @@ use crate::fine::{PosExt, Splat4thExt, u8_to_f32};
 use crate::kurbo::Point;
 use vello_common::encode::EncodedImage;
 use vello_common::fearless_simd::{Bytes, Simd, SimdBase, SimdFloat, f32x4, f32x16, u8x16, u32x4};
+use vello_common::mask::Mask;
 use vello_common::pixmap::Pixmap;
 use vello_common::simd::element_wise_splat;
+
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub enum ImagePixels<'a> {
+    Pixmap(&'a Pixmap),
+    AlphaMask(&'a Mask),
+}
+
+impl ImagePixels<'_> {
+    fn dimensions(self) -> (u16, u16) {
+        match self {
+            Self::Pixmap(pixmap) => (pixmap.width(), pixmap.height()),
+            Self::AlphaMask(mask) => (mask.width(), mask.height()),
+        }
+    }
+}
 
 /// A painter for nearest-neighbor images with no skewing.
 #[derive(Debug)]
@@ -23,11 +40,11 @@ impl<'a, S: Simd> PlainNNImagePainter<'a, S> {
     pub(crate) fn new(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> Self {
-        let data = ImagePainterData::new(simd, image, pixmap, start_x, start_y);
+        let data = ImagePainterData::new(simd, image, pixels, start_x, start_y);
 
         simd.vectorize(
             #[inline(always)]
@@ -98,11 +115,11 @@ impl<'a, S: Simd> NNImagePainter<'a, S> {
     pub(crate) fn new(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> Self {
-        let data = ImagePainterData::new(simd, image, pixmap, start_x, start_y);
+        let data = ImagePainterData::new(simd, image, pixels, start_x, start_y);
 
         Self { data, simd }
     }
@@ -168,11 +185,11 @@ impl<'a, S: Simd, const QUALITY: u8> FilteredImagePainter<'a, S, QUALITY> {
     pub(crate) fn new(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> Self {
-        let data = ImagePainterData::new(simd, image, pixmap, start_x, start_y);
+        let data = ImagePainterData::new(simd, image, pixels, start_x, start_y);
 
         Self { data, simd }
     }
@@ -355,7 +372,7 @@ pub(crate) fn fract_floor<S: Simd>(val: f32x4<S>) -> f32x4<S> {
 pub(crate) struct ImagePainterData<'a, S: Simd> {
     pub(crate) cur_pos: Point,
     pub(crate) image: &'a EncodedImage,
-    pub(crate) pixmap: &'a Pixmap,
+    pixels: ImagePixels<'a>,
     pub(crate) x_advances: (f32, f32),
     pub(crate) y_advances: (f32, f32),
     pub(crate) height: f32x4<S>,
@@ -369,21 +386,22 @@ impl<'a, S: Simd> ImagePainterData<'a, S> {
     pub(crate) fn new(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> Self {
         simd.vectorize(
             #[inline(always)]
             || {
-                let width = pixmap.width() as f32;
-                let height = pixmap.height() as f32;
+                let (width, height) = pixels.dimensions();
+                let width_u32 = u32x4::splat(simd, u32::from(width));
+                let width = f32::from(width);
+                let height = f32::from(height);
                 let start_pos = image.transform * Point::new(start_x, start_y);
 
                 let width_inv = f32x4::splat(simd, 1.0 / width);
                 let height_inv = f32x4::splat(simd, 1.0 / height);
                 let width = f32x4::splat(simd, width);
-                let width_u32 = u32x4::splat(simd, pixmap.width() as u32);
                 let height = f32x4::splat(simd, height);
 
                 let x_advances = (image.x_advance.x as f32, image.x_advance.y as f32);
@@ -391,7 +409,7 @@ impl<'a, S: Simd> ImagePainterData<'a, S> {
 
                 Self {
                     cur_pos: start_pos,
-                    pixmap,
+                    pixels,
                     x_advances,
                     y_advances,
                     image,
@@ -415,15 +433,31 @@ pub(crate) fn sample<S: Simd>(
 ) -> u8x16<S> {
     let idx = x_positions.to_int::<u32x4<S>>() + y_positions.to_int::<u32x4<S>>() * data.width_u32;
 
-    u32x4::from_slice(
-        simd,
-        &[
-            data.pixmap.sample_idx(idx[0]).to_u32(),
-            data.pixmap.sample_idx(idx[1]).to_u32(),
-            data.pixmap.sample_idx(idx[2]).to_u32(),
-            data.pixmap.sample_idx(idx[3]).to_u32(),
-        ],
-    )
+    match data.pixels {
+        ImagePixels::Pixmap(pixmap) => u32x4::from_slice(
+            simd,
+            &[
+                pixmap.sample_idx(idx[0]).to_u32(),
+                pixmap.sample_idx(idx[1]).to_u32(),
+                pixmap.sample_idx(idx[2]).to_u32(),
+                pixmap.sample_idx(idx[3]).to_u32(),
+            ],
+        ),
+        ImagePixels::AlphaMask(mask) => {
+            let alpha = mask.data();
+            let samples = u32x4::from_slice(
+                simd,
+                &[
+                    u32::from(alpha[idx[0] as usize]),
+                    u32::from(alpha[idx[1] as usize]),
+                    u32::from(alpha[idx[2] as usize]),
+                    u32::from(alpha[idx[3] as usize]),
+                ],
+            );
+            // Expand only this batch of sampled texels to premultiplied white.
+            samples * 0x0101_0101
+        }
+    }
     .to_bytes()
 }
 

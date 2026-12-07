@@ -6,10 +6,11 @@
 use crate::pixmap::Pixmap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use peniko::Blob;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct MaskRepr {
-    data: Vec<u8>,
+    data: Blob<u8>,
     width: u16,
     height: u16,
 }
@@ -17,8 +18,19 @@ struct MaskRepr {
 // Note that we are on purpose storing width and height inside the `Arc`
 // to reduce the memory footprint of the struct.
 /// A mask.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Mask(Arc<MaskRepr>);
+
+impl PartialEq for Mask {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.width() == other.width()
+                && self.height() == other.height()
+                && self.data() == other.data())
+    }
+}
+
+impl Eq for Mask {}
 
 impl Mask {
     /// Create a new alpha mask from the pixmap.
@@ -41,6 +53,15 @@ impl Mask {
     ///
     /// Panics if the `data` vector is not of length `width * height`.
     pub fn from_parts(data: Vec<u8>, width: u16, height: u16) -> Self {
+        Self::from_shared_parts(Blob::new(Arc::new(data)), width, height)
+    }
+
+    /// Create a mask from shared row-major A8 data without copying it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data` is not of length `width * height`.
+    pub fn from_shared_parts(data: Blob<u8>, width: u16, height: u16) -> Self {
         assert_eq!(
             data.len(),
             usize::from(width) * usize::from(height),
@@ -80,11 +101,7 @@ impl Mask {
             })
             .collect::<Vec<u8>>();
 
-        Self(Arc::new(MaskRepr {
-            data,
-            width: pixmap.width(),
-            height: pixmap.height(),
-        }))
+        Self::from_parts(data, pixmap.width(), pixmap.height())
     }
 
     /// Return the width of the mask.
@@ -99,6 +116,12 @@ impl Mask {
         self.0.height
     }
 
+    /// Return the row-major A8 coverage values.
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        self.0.data.data()
+    }
+
     /// Sample the value at a specific location.
     ///
     /// This function might panic or yield a wrong result if the location
@@ -111,6 +134,6 @@ impl Mask {
             "cannot sample mask outside of its range"
         );
 
-        repr.data[y as usize * repr.width as usize + x as usize]
+        repr.data.data()[y as usize * repr.width as usize + x as usize]
     }
 }

@@ -3,7 +3,7 @@
 
 //! Types for paints.
 
-use crate::pixmap::Pixmap;
+use crate::{mask::Mask, pixmap::Pixmap};
 use alloc::sync::Arc;
 pub use peniko::Color;
 use peniko::{
@@ -74,6 +74,10 @@ impl ImageId {
 pub enum ImageSource {
     /// Pixmap pixels travel with the scene packet.
     Pixmap(Arc<Pixmap>),
+    /// A sampled A8 image, supported by `vello_cpu`. Each texel represents
+    /// premultiplied white with its stored alpha. Apply [`TintMode::AlphaMask`]
+    /// to paint it with another color.
+    AlphaMask(Mask),
     /// Pixmap pixels were registered earlier; this is just a handle.
     OpaqueId {
         /// The image handle.
@@ -108,6 +112,7 @@ impl ImageSource {
     pub fn may_have_transparency(&self) -> bool {
         match self {
             Self::Pixmap(p) => p.may_have_transparency(),
+            Self::AlphaMask(_) => true,
             Self::OpaqueId {
                 may_have_transparency,
                 ..

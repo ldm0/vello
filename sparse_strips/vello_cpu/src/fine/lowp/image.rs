@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::fine::PosExt;
-use crate::fine::common::image::{ImagePainterData, extend, fract_floor, sample};
+use crate::fine::common::image::{ImagePainterData, ImagePixels, extend, fract_floor, sample};
 use crate::fine::macros::u8x16_painter;
 use vello_common::encode::EncodedImage;
 use vello_common::fearless_simd::{Simd, SimdBase, SimdFloat, f32x4, u8x16, u16x16};
-use vello_common::pixmap::Pixmap;
 use vello_common::simd::element_wise_splat;
 use vello_common::util::{Div255Ext, f32_to_u8};
 
@@ -21,11 +20,11 @@ impl<'a, S: Simd> BilinearImagePainter<'a, S> {
     pub(crate) fn new(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> Self {
-        let data = ImagePainterData::new(simd, image, pixmap, start_x, start_y);
+        let data = ImagePainterData::new(simd, image, pixels, start_x, start_y);
 
         Self { data, simd }
     }
@@ -140,11 +139,11 @@ impl<'a, S: Simd> PlainBilinearImagePainter<'a, S> {
     pub(crate) fn new(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> Self {
-        let data = ImagePainterData::new(simd, image, pixmap, start_x, start_y);
+        let data = ImagePainterData::new(simd, image, pixels, start_x, start_y);
 
         simd.vectorize(
             #[inline(always)]

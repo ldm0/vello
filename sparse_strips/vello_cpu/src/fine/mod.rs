@@ -19,6 +19,8 @@ pub(crate) use crate::fine::common::gradient::calculate_t_vals;
 pub(crate) use crate::fine::common::gradient::linear::SimdLinearKind;
 pub(crate) use crate::fine::common::gradient::radial::SimdRadialKind;
 pub(crate) use crate::fine::common::gradient::sweep::SimdSweepKind;
+#[doc(hidden)]
+pub use crate::fine::common::image::ImagePixels;
 use crate::fine::common::image::{FilteredImagePainter, NNImagePainter, PlainNNImagePainter};
 use crate::fine::common::rounded_blurred_rect::BlurredRoundedRectFiller;
 use crate::peniko::{BlendMode, ImageQuality};
@@ -295,13 +297,13 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     fn plain_nn_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
         simd.vectorize(
             #[inline(always)]
-            || PlainNNImagePainter::new(simd, image, pixmap, start_x, start_y),
+            || PlainNNImagePainter::new(simd, image, pixels, start_x, start_y),
         )
     }
 
@@ -312,13 +314,13 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     fn nn_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
         simd.vectorize(
             #[inline(always)]
-            || NNImagePainter::new(simd, image, pixmap, start_x, start_y),
+            || NNImagePainter::new(simd, image, pixels, start_x, start_y),
         )
     }
 
@@ -328,13 +330,13 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     fn medium_quality_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
         simd.vectorize(
             #[inline(always)]
-            || FilteredImagePainter::<S, 1>::new(simd, image, pixmap, start_x, start_y),
+            || FilteredImagePainter::<S, 1>::new(simd, image, pixels, start_x, start_y),
         )
     }
 
@@ -344,13 +346,13 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     fn plain_medium_quality_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
         simd.vectorize(
             #[inline(always)]
-            || FilteredImagePainter::<S, 1>::new(simd, image, pixmap, start_x, start_y),
+            || FilteredImagePainter::<S, 1>::new(simd, image, pixels, start_x, start_y),
         )
     }
 
@@ -360,13 +362,13 @@ pub trait FineKernel<S: Simd>: Send + Sync + 'static {
     fn high_quality_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
         simd.vectorize(
             #[inline(always)]
-            || FilteredImagePainter::<S, 2>::new(simd, image, pixmap, start_x, start_y),
+            || FilteredImagePainter::<S, 2>::new(simd, image, pixels, start_x, start_y),
         )
     }
 
@@ -997,12 +999,17 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                 }
             }
             EncodedPaint::Image(image) => {
-                let pixmap = match &image.source {
-                    ImageSource::Pixmap(pixmap) => pixmap.clone(),
-                    ImageSource::OpaqueId { id, .. } => resources
-                        .image_resolver
-                        .resolve(*id)
-                        .unwrap_or_else(|| panic!("Image {:?} not found in registry", id)),
+                let resolved;
+                let pixels = match &image.source {
+                    ImageSource::Pixmap(pixmap) => ImagePixels::Pixmap(pixmap),
+                    ImageSource::AlphaMask(mask) => ImagePixels::AlphaMask(mask),
+                    ImageSource::OpaqueId { id, .. } => {
+                        resolved = resources
+                            .image_resolver
+                            .resolve(*id)
+                            .unwrap_or_else(|| panic!("Image {:?} not found in registry", id));
+                        ImagePixels::Pixmap(&resolved)
+                    }
                 };
                 let tint = image.tint.as_ref();
 
@@ -1013,7 +1020,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                             fill_complex_paint!(
                                 image.may_have_transparency,
                                 T::plain_medium_quality_image_painter(
-                                    simd, image, &pixmap, sampler_x, sampler_y
+                                    simd, image, pixels, sampler_x, sampler_y
                                 ),
                                 tint
                             );
@@ -1021,7 +1028,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                             fill_complex_paint!(
                                 image.may_have_transparency,
                                 T::high_quality_image_painter(
-                                    simd, image, &pixmap, sampler_x, sampler_y
+                                    simd, image, pixels, sampler_x, sampler_y
                                 ),
                                 tint
                             );
@@ -1033,7 +1040,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                             fill_complex_paint!(
                                 image.may_have_transparency,
                                 T::medium_quality_image_painter(
-                                    simd, image, &pixmap, sampler_x, sampler_y
+                                    simd, image, pixels, sampler_x, sampler_y
                                 ),
                                 tint
                             );
@@ -1041,7 +1048,7 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                             fill_complex_paint!(
                                 image.may_have_transparency,
                                 T::high_quality_image_painter(
-                                    simd, image, &pixmap, sampler_x, sampler_y
+                                    simd, image, pixels, sampler_x, sampler_y
                                 ),
                                 tint
                             );
@@ -1050,14 +1057,14 @@ impl<S: Simd, T: FineKernel<S>> Fine<S, T> {
                     (false, true) => {
                         fill_complex_paint!(
                             image.may_have_transparency,
-                            T::plain_nn_image_painter(simd, image, &pixmap, sampler_x, sampler_y),
+                            T::plain_nn_image_painter(simd, image, pixels, sampler_x, sampler_y),
                             tint
                         );
                     }
                     (true, true) => {
                         fill_complex_paint!(
                             image.may_have_transparency,
-                            T::nn_image_painter(simd, image, &pixmap, sampler_x, sampler_y),
+                            T::nn_image_painter(simd, image, pixels, sampler_x, sampler_y),
                             tint
                         );
                     }

@@ -15,6 +15,7 @@ mod image;
 
 use crate::filter::context::ScratchBuffer;
 use crate::filter::filter_lowp;
+use crate::fine::ImagePixels;
 use crate::fine::lowp::image::{BilinearImagePainter, PlainBilinearImagePainter};
 use crate::fine::{COLOR_COMPONENTS, FineKernel, Painter, Splat4thExt, TILE_HEIGHT_COMPONENTS};
 use crate::peniko::BlendMode;
@@ -97,13 +98,13 @@ impl<S: Simd> FineKernel<S> for U8Kernel {
     fn medium_quality_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
         simd.vectorize(
             #[inline(always)]
-            || BilinearImagePainter::new(simd, image, pixmap, start_x, start_y),
+            || BilinearImagePainter::new(simd, image, pixels, start_x, start_y),
         )
     }
 
@@ -114,13 +115,13 @@ impl<S: Simd> FineKernel<S> for U8Kernel {
     fn plain_medium_quality_image_painter<'a>(
         simd: S,
         image: &'a EncodedImage,
-        pixmap: &'a Pixmap,
+        pixels: ImagePixels<'a>,
         start_x: f64,
         start_y: f64,
     ) -> impl Painter + 'a {
         simd.vectorize(
             #[inline(always)]
-            || PlainBilinearImagePainter::new(simd, image, pixmap, start_x, start_y),
+            || PlainBilinearImagePainter::new(simd, image, pixels, start_x, start_y),
         )
     }
 
